@@ -79,12 +79,17 @@ fn question_text(line: &str) -> Option<String> {
     }
     let rest = t.strip_prefix(['Q', 'q']).unwrap_or(&t);
     let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-    let t = if digits.len() < rest.len() {
-        // `1.`, `1)`, `Q1:`, `1/`, and dashes: `### Q1 — Who is it for?`, `5 - Who pays?`.
-        digits.trim_start_matches(['.', ')', ':', '/', '-', '\u{2013}', '\u{2014}', ' '])
-    } else {
-        t.as_str()
-    };
+    // `1.`, `1)`, `Q1:`, `1/`, and dashes: `### Q1 — Who is it for?`, `5 - Who pays?`.
+    let after = digits.trim_start();
+    let body = after.trim_start_matches(['.', ')', ':', '/', '-', '\u{2013}', '\u{2014}']);
+    let mark = &after[..after.len() - body.len()];
+    // Without a mark the digits belong to the question, as in `2FA or passwords?`. So do those
+    // of `1.5 hours`, `24/7` and `2-way`.
+    let numbered = digits.len() < rest.len()
+        && !mark.is_empty()
+        && !body.starts_with(|c: char| c.is_ascii_digit())
+        && (mark != "-" || body.starts_with(char::is_whitespace));
+    let t = if numbered { body } else { t.as_str() };
     Some(t.trim().to_string())
 }
 
@@ -750,6 +755,19 @@ mod tests {
             ("**1. Which stack?** (decides the rest)", "Which stack?"),
         ] {
             assert_eq!(question_text(line).as_deref(), Some(want), "{line}");
+        }
+        // Digits that are part of the question stay.
+        for line in [
+            "2FA or passwords?",
+            "3D or 2D?",
+            "5 seats or 10?",
+            "1.5 hours or 2?",
+            "24/7 support?",
+            "2-way sync?",
+        ] {
+            assert_eq!(question_text(line).as_deref(), Some(line));
+            let numbered = format!("### 1. {line}");
+            assert_eq!(question_text(&numbered).as_deref(), Some(line));
         }
         // The guess belongs to the question it follows, not the one before it.
         let grill = "1. Who is it for?\nYou.\nSource: notes.md\n\n**2. Which stack?** (decides the rest)\nRust.\nSource: guess, ask\n";
