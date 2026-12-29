@@ -55,6 +55,8 @@ pub struct Sources {
     /// GitHub issues never to pick, as `owner/repo#12` or the issue's URL.
     pub skip_issues: Vec<String>,
     pub repos: Vec<String>,
+    /// Ticks the `- [ ]` a finished idea came from in its Markdown note. Off, no note is written.
+    pub tick_done: bool,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -298,6 +300,7 @@ notify_url = "https://ntfy.sh/my-sleepytoken"
 [sources]
 only = ["markdown"]
 markdown = ["~/notes"]
+tick_done = true
 [agents.claude]
 enabled = false
 [agents.mine]
@@ -314,6 +317,8 @@ reserve_percent = 20
         );
         assert!(cfg.source_on("markdown"));
         assert!(!cfg.source_on("claude"));
+        assert!(cfg.sources.tick_done);
+        assert!(!Config::default().sources.tick_done);
         assert_eq!(cfg.agents["claude"].enabled, Some(false));
         assert_eq!(cfg.agents["mine"].command.as_ref().unwrap()[0], "my-agent");
         assert_eq!(cfg.agents["mine"].reserve_percent, Some(20.0));

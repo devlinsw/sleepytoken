@@ -1,229 +1,287 @@
-//! Hakt erledigte Ideen in ihren Quelldateien ab: aus `- [ ]` wird `- [x]`.
+//! `[sources] tick_done`: the `- [ ]` a finished idea came from becomes `- [x]` in its note.
 //!
-//! sleepytoken merkt sich Erledigtes in `~/.sleepytoken/history.json`, die Quelldatei
-//! (z.B. `~/notes/IDEAS.md`) behielt ihre offene Checkbox. Dieser Abgleich setzt den
-//! Haken an der Zeile, aus der der Task stammt: `Task::from` traegt die `pfad:zeile`-Orte
-//! der Kandidaten, aus denen der Picker den Task gebaut hat.
-//!
-//! Bewusst kein Wort-Vergleich als Zuordnung: "Write tests for the parser" und "Write
-//! tests for the exporter" teilen zwei Woerter — ein solcher Treffer waere geraten.
-//! Getickt wird nur die Zeile, die die Location nennt, und nur wenn sie noch eine offene
-//! Checkbox ist und ihr Text noch zur Idee passt (Schutz gegen eine verschobene Zeile).
-//!
-//! Bekannter Rest: zwischen Lesen und Schreiben liegt ein Fenster, in dem ein Editor
-//! speichern koennte; dessen Fassung wuerde ueberschrieben. Fuer einen naechtlichen Lauf
-//! auf eigenen Notizen ist das ein akzeptiertes Risiko (kein Lock, den der Editor eh
-//! nicht beachtet).
+//! The note may have changed since the night read it, so a box is ticked only on the line its own
+//! task names, and only while that line still shares two words with the task's title or brief.
 
-use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::io::{Error, ErrorKind, Write};
+use std::path::Path;
 
+use crate::events::Log;
 use crate::ideas;
+use crate::report::count;
+use crate::sources::notes::is_markdown;
 use crate::sources::{after_list_marker, blockquote};
 use crate::tasks::{Status, Task};
+use crate::util;
 
-/// `location` ist `pfad:zeile` (siehe `sources/notes.rs`); die Zeile ist 1-basiert.
-fn split_location(location: &str) -> Option<(PathBuf, usize)> {
-    let (path, line) = location.rsplit_once(':')?;
-    let n: usize = line.parse().ok()?;
-    if path.is_empty() || n == 0 {
-        return None;
+/// Ticks the boxes of the finished tasks and logs how many, in which notes, and what failed.
+pub fn tick(tasks: &[Task], log: &Log) {
+    let mut boxes = 0;
+    let mut notes = Vec::new();
+    for task in tasks.iter().filter(|t| t.status == Status::Done) {
+        let words = &ideas::words(&task.title) | &ideas::words(&task.brief);
+        for (note, line) in task.from.iter().filter_map(|from| note_line(from)) {
+            match tick_line(&util::expand(note), line, &words) {
+                Ok(false) => {}
+                Ok(true) => {
+                    boxes += 1;
+                    if !notes.contains(&note) {
+                        notes.push(note);
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("could not tick {note}:{line}: {err}");
+                    log.emit("fail", "", &task.slug, &msg);
+                }
+            }
+        }
     }
-    Some((crate::util::expand(path), n))
+    if boxes > 0 {
+        let boxes = count(boxes, "box", "boxes");
+        let msg = format!("ticked {boxes} in {}", notes.join(", "));
+        log.emit("note", "", "", &msg);
+    }
 }
 
-/// Hat die Zeile eine offene Checkbox? Blockquote-Praefixe und Listenmarker werden so
-/// gelesen wie der Miner sie liest (`blockquote`, `after_list_marker`) — also auch
-/// `> - [ ]`, `1. [ ]` oder mehrere Leerzeichen/Tabs hinter dem Marker.
-fn open_box(line: &str) -> bool {
-    let (_, quoted) = blockquote(line.trim_start());
-    let Some(rest) = after_list_marker(quoted) else {
-        return false;
+/// The Markdown note and the line in a location like `~/notes/ideas.md:3`.
+fn note_line(location: &str) -> Option<(&str, usize)> {
+    let (note, line) = location.rsplit_once(':')?;
+    let line = line.parse().ok()?;
+    is_markdown(Path::new(note)).then_some((note, line))
+}
+
+/// Ticks the box on `line` of `note`, and answers whether there was one to tick. The path is
+/// resolved once, so the file that is replaced is the one that was read, and a link stays a link.
+fn tick_line(note: &Path, line: usize, words: &HashSet<String>) -> std::io::Result<bool> {
+    let note = match std::fs::canonicalize(note) {
+        Err(gone) if gone.kind() == ErrorKind::NotFound => return Ok(false),
+        note => note?,
     };
-    rest.strip_prefix("[ ]")
-        .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']))
+    let before = std::fs::read_to_string(&note)?;
+    let Some(space) = open_box(&before, line, words) else {
+        return Ok(false);
+    };
+    let mut after = before.clone();
+    after.replace_range(space..=space, "x");
+    replace(&note, &before, &after)?;
+    Ok(true)
 }
 
-/// Schreibt die vollstaendige Fassung neben die Datei und ersetzt die Quelle erst dann —
-/// ein Fehler mittendrin laesst die Notiz also unberuehrt (kein Abschneiden vor dem
-/// Schreiben). Ein Symlink wird aufgeloest, damit der Link stehen bleibt und sein Ziel
-/// ersetzt wird; die Rechte der Quelle bleiben erhalten.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "note".into());
-    let tmp = dir.join(format!(".{name}.sleepytoken-tmp-{}", std::process::id()));
-    let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    if let Some(p) = perms {
-        let _ = std::fs::set_permissions(&tmp, p);
+/// Where the space of the open `- [ ]` on `line` is, when its text shares two of `words`. The
+/// marks in front of the box are read as the miner reads them.
+fn open_box(text: &str, line: usize, words: &HashSet<String>) -> Option<usize> {
+    let above = text.split_inclusive('\n').take(line.checked_sub(1)?);
+    let start: usize = above.map(str::len).sum();
+    let raw = text[start..].lines().next()?;
+    let (_, quoted) = blockquote(raw.trim_start_matches('\u{feff}').trim_start());
+    let item = after_list_marker(quoted)?;
+    let idea = item
+        .strip_prefix("[ ]")
+        .filter(|idea| idea.starts_with([' ', '\t']))?;
+    let shared = ideas::words(idea).intersection(words).count();
+    (shared >= 2).then(|| start + raw.len() - item.len() + 1)
+}
+
+/// Puts `after` in the place of `note`, with its permissions, unless `note` no longer holds
+/// `before`. The new text waits in a private file beside the note, which is gone on any failure.
+fn replace(note: &Path, before: &str, after: &str) -> std::io::Result<()> {
+    let permissions = std::fs::metadata(note)?.permissions();
+    if permissions.readonly() {
+        return Err(Error::other("the file is read-only"));
     }
-    if let Err(e) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    let mut next = tempfile::Builder::new()
+        .prefix(".sleepytoken-")
+        .tempfile_in(note.parent().unwrap_or(Path::new(".")))?;
+    next.write_all(after.as_bytes())?;
+    next.as_file().set_permissions(permissions)?;
+    next.as_file().sync_all()?;
+    if std::fs::read(note)? != before.as_bytes() {
+        return Err(Error::other("the file changed in the meantime"));
     }
+    next.persist(note)?;
     Ok(())
-}
-
-/// Hakt die offenen Checkboxen erledigter Tasks in ihren Quelldateien ab.
-/// Gibt die Zahl der gesetzten Haken zurueck (nur erfolgreich geschriebene zaehlen).
-pub fn tick(tasks: &[Task]) -> usize {
-    let done: Vec<&Task> = tasks
-        .iter()
-        .filter(|t| matches!(t.status, Status::Done))
-        .collect();
-    if done.is_empty() {
-        return 0;
-    }
-
-    // Zeilennummern je Datei — aus den Quellorten der erledigten Tasks (nicht aus allen
-    // geminten Orten): eine Zeile wird nur angefasst, wenn ihr Task sie benennt.
-    let mut wanted: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
-    for t in &done {
-        for loc in &t.from {
-            if let Some((path, line)) = split_location(loc) {
-                wanted.entry(path).or_default().push(line);
-            }
-        }
-    }
-    if wanted.is_empty() {
-        return 0;
-    }
-
-    // Wortmengen der erledigten Tasks: die Zeile an der Location muss noch zu einem von
-    // ihnen passen, sonst wurde die Notiz umsortiert und die Zeilennummer zeigt woanders hin.
-    let words: Vec<HashSet<String>> = done
-        .iter()
-        .map(|t| ideas::words(&format!("{} {} {}", t.title, t.brief, t.note)))
-        .filter(|w| !w.is_empty())
-        .collect();
-
-    let mut total = 0;
-    for (path, mut lines) in wanted {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if !text.contains("[ ]") {
-            continue;
-        }
-        lines.sort_unstable();
-        lines.dedup();
-
-        let mut out = String::with_capacity(text.len());
-        let mut changed_here = 0usize;
-        for (i, line) in text.split_inclusive('\n').enumerate() {
-            let n = i + 1;
-            let hit = lines.binary_search(&n).is_ok()
-                && open_box(line)
-                && {
-                    let lw = ideas::words(line);
-                    words.iter().any(|w| w.intersection(&lw).count() >= 2)
-                };
-            if hit {
-                out.push_str(&line.replacen("[ ]", "[x]", 1));
-                changed_here += 1;
-            } else {
-                out.push_str(line);
-            }
-        }
-        if changed_here == 0 {
-            continue;
-        }
-        match write_atomic(&path, &out) {
-            Ok(()) => total += changed_here,
-            Err(e) => eprintln!("writeback: {} nicht geschrieben: {e}", path.display()),
-        }
-    }
-    total
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
-    fn done_task(title: &str, brief: &str, from: &[String]) -> Task {
+    fn note(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ideas.md");
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    fn done(title: &str, note: &Path, line: usize) -> Task {
         Task {
-            slug: "t".into(),
-            title: title.into(),
-            kind: "build".into(),
-            why: String::new(),
-            brief: brief.into(),
-            repo: None,
-            from: from.to_vec(),
-            dir: PathBuf::new(),
-            branch: None,
+            brief: String::new(),
+            from: vec![format!("{}:{line}", note.display())],
             status: Status::Done,
-            agents: vec![],
-            last_agent: None,
-            runs: 1,
-            failures: 0,
-            note: String::new(),
-            limited_by: vec![],
+            ..crate::tasks::pinned(title, "", Path::new(""), &[])
+        }
+    }
+
+    /// What the night logs when it ticks the boxes of `tasks`.
+    fn logged(tasks: &[Task]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        tick(tasks, &Log::open(&path));
+        crate::events::read(&path)
+            .iter()
+            .map(|e| format!("{}: {}", e.kind, e.msg))
+            .collect()
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn only_the_box_on_the_named_line_is_ticked() {
+        let (_dir, path) = note(
+            "# Ideas\n- [ ] Write tests for the parser\n- [ ] Write more parser tests\n- [ ] Tidy the reset clock\n",
+        );
+        let mut by_brief = done("Night one", &path, 2);
+        by_brief.brief = "The parser gets its tests.".into();
+        let mut unfinished = done("Tidy the reset clock", &path, 4);
+        unfinished.status = Status::Pending;
+        assert_eq!(
+            logged(&[by_brief, unfinished]),
+            [format!("note: ticked 1 box in {}", path.display())]
+        );
+        assert_eq!(
+            read(&path),
+            "# Ideas\n- [x] Write tests for the parser\n- [ ] Write more parser tests\n- [ ] Tidy the reset clock\n"
+        );
+    }
+
+    #[test]
+    fn the_words_of_another_task_do_not_count() {
+        let text = "- [ ] Fix the exporter crash\n";
+        let (_dir, path) = note(text);
+        let (_other_dir, other) = note("- [x] Fix the exporter crash\n");
+        let parser = done("Write tests for the parser", &path, 1);
+        let exporter = done("Fix the exporter crash", &other, 1);
+        assert!(logged(&[parser, exporter]).is_empty());
+        assert_eq!(read(&path), text);
+    }
+
+    #[test]
+    fn a_line_that_moved_stays_open() {
+        let text = "- [ ] Fix the parser crash\n- [ ] Write tests for the parser\n";
+        let (_dir, path) = note(text);
+        for line in [0, 1, 3, 9] {
+            assert!(logged(&[done("Write tests for the parser", &path, line)]).is_empty());
+        }
+        assert_eq!(read(&path), text);
+    }
+
+    #[test]
+    fn a_note_that_changed_in_between_stays_as_it_is() {
+        let saved = "- [ ] Write tests\n- [ ] Added by an editor\n";
+        let (dir, path) = note(saved);
+        let err = replace(&path, "- [ ] Write tests\n", "- [x] Write tests\n").unwrap_err();
+        assert_eq!(err.to_string(), "the file changed in the meantime");
+        assert_eq!(read(&path), saved);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn line_endings_and_a_byte_order_mark_survive() {
+        let (dir, path) =
+            note("\u{feff}- [ ] Write tests for the parser\r\n\r\n- [ ] Fix the exporter crash");
+        let tasks = [
+            done("Write tests for the parser", &path, 1),
+            done("Fix the exporter crash", &path, 3),
+        ];
+        assert_eq!(
+            logged(&tasks),
+            [format!("note: ticked 2 boxes in {}", path.display())]
+        );
+        assert_eq!(
+            read(&path),
+            "\u{feff}- [x] Write tests for the parser\r\n\r\n- [x] Fix the exporter crash"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissions_and_a_link_survive() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = note("- [ ] Write tests for the parser\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        logged(&[done("Write tests for the parser", &link, 1)]);
+        assert_eq!(read(&path), "- [x] Write tests for the parser\n");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_written_is_named_and_left_alone() {
+        let text = "- [ ] Write tests for the parser\n";
+        let (_dir, path) = note(text);
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let task = done("Write tests for the parser", &path, 1);
+        let failed = format!("fail: could not tick {}:1: ", path.display());
+        assert_eq!(logged(&[task]), [format!("{failed}the file is read-only")]);
+        assert_eq!(read(&path), text);
+
+        let (_dir, path) = note("");
+        let latin = b"- [ ] Write tests for the caf\xe9 parser\n";
+        std::fs::write(&path, latin).unwrap();
+        let lines = logged(&[done("Write tests for the parser", &path, 1)]);
+        assert!(lines[0].starts_with("fail: could not tick "), "{lines:?}");
+        assert!(lines[0].contains("UTF-8"), "{lines:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), latin);
+    }
+
+    #[test]
+    fn boxes_are_read_as_the_miner_reads_them() {
+        let words = ideas::words("Tidy the reset clock");
+        for line in [
+            "- [ ] Tidy the reset clock",
+            "  * [ ] TODO: tidy the reset clock",
+            "1. [ ] Tidy the reset clock",
+            "> - [ ] Tidy the reset clock",
+            ">\t-   [ ]\tTidy the reset clock",
+        ] {
+            let space = open_box(line, 1, &words).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(&line[space - 1..=space + 1], "[ ]", "{line}");
+        }
+        for line in [
+            "- [x] Tidy the reset clock",
+            "- [/] Tidy the reset clock",
+            "- [ ](clock.md) Tidy the reset clock",
+            "- Tidy the reset clock [ ]",
+            "Tidy the reset clock",
+        ] {
+            assert_eq!(open_box(line, 1, &words), None, "{line}");
         }
     }
 
     #[test]
-    fn open_box_variants() {
-        assert!(open_box("- [ ] WinRaRust: 7-Zip\n"));
-        assert!(open_box("* [ ] etwas\n"));
-        assert!(open_box("1. [ ] etwas\n"));
-        assert!(open_box("> - [ ] im Zitat\n"));
-        assert!(open_box(">\t-   [ ] tab und weitere Leerzeichen\n"));
-        assert!(!open_box("- [x] schon fertig\n"));
-        assert!(!open_box("normaler Text\n"));
-    }
-
-    #[test]
-    fn split_location_at_last_colon() {
-        let (p, n) = split_location("~/notes/IDEAS.md:12").unwrap();
-        assert!(p.ends_with("notes/IDEAS.md"), "{p:?}");
-        assert_eq!(n, 12);
-        assert!(split_location("Apple Reminders: Einkauf").is_none());
-    }
-
-    #[test]
-    fn tick_marks_only_the_located_box() {
-        let dir = std::env::temp_dir().join(format!("st-wb-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("IDEAS.md");
-        std::fs::write(&file,
-            "# Ideen\n\n- [ ] WinRaRust: 7-Zip-Entpacken unterstuetzen (Format-Liste erweitern, Tests dazu)\n- [ ] SmallTV: Energie-Display um Gasverbrauch-Erkennung erweitern\n").unwrap();
-        let t = done_task(
-            "WinRaRust 7-Zip extraction",
-            "Rust extraction module that supports 7z archives alongside common formats, format list extended, tests",
-            &[format!("{}:3", file.display())],
+    fn only_a_line_in_a_markdown_file_is_ticked() {
+        assert_eq!(
+            note_line("~/notes/ideas.md:12"),
+            Some(("~/notes/ideas.md", 12))
         );
-        assert_eq!(tick(&[t]), 1);
-        let after = std::fs::read_to_string(&file).unwrap();
-        assert!(after.contains("- [x] WinRaRust"), "{after}");
-        assert!(after.contains("- [ ] SmallTV"), "{after}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn tick_leaves_a_shifted_line_alone() {
-        // Die Zeile an der Location gehoert inzwischen zu einer anderen Idee; der Task
-        // teilt mit ihr nur Woerter ("write", "tests") — das darf nicht ticken.
-        let dir = std::env::temp_dir().join(format!("st-wb-shift-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("IDEAS.md");
-        std::fs::write(&file, "# Ideas\n- [ ] Fix the exporter bug\n- [ ] Something else entirely\n")
-            .unwrap();
-        let t = done_task(
-            "Write tests for the parser",
-            "Tests around the parser module",
-            &[format!("{}:2", file.display())],
-        );
-        assert_eq!(tick(&[t]), 0);
-        let after = std::fs::read_to_string(&file).unwrap();
-        assert!(after.contains("- [ ] Fix the exporter bug"), "{after}");
-        let _ = std::fs::remove_dir_all(&dir);
+        for other in [
+            "~/org/ideas.org:12",
+            "~/code/app/src/main.rs:12",
+            "~/sleepytoken/2026-12-08/fix-it",
+            "Apple Reminders: Shopping",
+            "https://github.com/acme/web/issues/7",
+        ] {
+            assert_eq!(note_line(other), None, "{other}");
+        }
     }
 }

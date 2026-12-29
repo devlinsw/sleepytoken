@@ -509,6 +509,9 @@ fn format_show_with(
     if !cfg.sources.repos.is_empty() {
         source_parts.push(format!("repos: {}", found(&cfg.sources.repos)));
     }
+    if cfg.sources.tick_done {
+        source_parts.push("tick_done: on".to_string());
+    }
     // These files sit outside the agent's session folders, so name the ones `ideas` will read.
     if let Some(agent) = agents.iter().find(|a| a.name == "opencode")
         && crate::sources::reads_sessions(cfg, agent)
@@ -1041,6 +1044,15 @@ skip = ["markdown", "my-agent", "claude"]
             )),
             "{out}"
         );
+    }
+
+    #[test]
+    fn format_show_says_when_finished_ideas_are_ticked() {
+        let mut cfg = Config::default();
+        assert!(!show(&cfg, None).unwrap().contains("tick_done"));
+        cfg.sources.tick_done = true;
+        let out = ui::strip_ansi(&show(&cfg, None).unwrap());
+        assert!(out.contains("source tick_done: on"), "{out}");
     }
 
     #[test]

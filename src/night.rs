@@ -24,6 +24,7 @@ use crate::tasks::{self, Phase, Status, Task};
 use crate::ui::{self, safe_println};
 use crate::usage::{self, Usage};
 use crate::util;
+use crate::writeback;
 
 pub struct Options {
     pub prompt: Option<String>,
@@ -983,7 +984,9 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     let shared = shared.into_inner().unwrap_or_else(|e| e.into_inner());
     save(&night, &shared.tasks);
     tasks::remember_tasks(&shared.tasks);
-    crate::writeback::tick(&shared.tasks);
+    if cfg.sources.tick_done {
+        writeback::tick(&shared.tasks, &log);
+    }
     let summary = report::write(&night, &shared.tasks, &shared.agents, start, Local::now())?;
     log.emit("end", "", "", &summary);
     report::notify(&summary, cfg.notify_url.as_deref());

@@ -372,6 +372,54 @@ fn a_night_hands_work_over_when_an_agent_hits_its_limit() {
 
 #[cfg(unix)]
 #[test]
+fn a_finished_idea_is_ticked_only_when_the_config_asks_for_it() {
+    for on in [false, true] {
+        let (_tmp, root, config) = setup();
+        if on {
+            let text = std::fs::read_to_string(&config).unwrap();
+            let text = text.replace("[sources]\n", "[sources]\ntick_done = true\n");
+            std::fs::write(&config, text).unwrap();
+        }
+        let notes = root.join("notes/ideas.md");
+        let before = std::fs::read_to_string(&notes).unwrap();
+        let saved = std::fs::metadata(&notes).unwrap().modified().unwrap();
+        let out = sleepytoken(&root, &config)
+            .args([
+                "run",
+                "--for",
+                "3m",
+                "--agents",
+                "steady",
+                "--max-tasks",
+                "1",
+                "--out",
+            ])
+            .arg(root.join("nights"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("1 done"), "{stdout}");
+        let after = std::fs::read_to_string(&notes).unwrap();
+        if on {
+            assert_eq!(after, before.replace("[ ] Make a tiny", "[x] Make a tiny"));
+            let line = "▸ ticked 1 box in ~/notes/ideas.md";
+            assert!(stdout.contains(line), "{stdout}");
+        } else {
+            assert_eq!(after, before);
+            let modified = std::fs::metadata(&notes).unwrap().modified().unwrap();
+            assert_eq!(modified, saved);
+            assert!(!stdout.contains("ticked"), "{stdout}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn an_offline_agent_gives_its_task_back_and_counts_no_failure() {
     let (_tmp, root, config) = setup();
     let offline = root.join("offline.sh");
