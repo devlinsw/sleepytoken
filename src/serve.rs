@@ -653,6 +653,7 @@ a { color: var(--moon); }
 const esc = (s) => String(s ?? '');
 let cursor = 0;
 let shownNight = null;
+let reportState = {};
 let pinned = new Set();
 const toast = (msg) => {
   const el = document.getElementById('toast');
@@ -697,7 +698,7 @@ async function loadNight() {
   const state = document.getElementById('state');
   let data = await getJSON('/api/night?after=' + cursor);
   if (data.error) { state.textContent = 'unreachable'; state.className = 'chip'; return; }
-  if (!data.night) { state.textContent = 'no night yet'; state.className = 'chip'; return; }
+  if (!data.night) { state.textContent = 'no night yet'; state.className = 'chip'; loadReport(data); return; }
   // A new night starts again at zero, and a night with fewer events so far is a new one too.
   // The answer above was fetched with the old cursor, so it skips the new night's first
   // events: ask again from the start rather than show a tail.
@@ -711,6 +712,7 @@ async function loadNight() {
   state.textContent = data.running ? 'night running' : 'last night';
   state.className = data.running ? 'chip on' : 'chip';
   document.getElementById('night').textContent = data.name || data.night;
+  loadReport(data);
   const box = document.getElementById('events');
   if (cursor === 0) box.textContent = '';
   const events = data.events || [];
@@ -773,14 +775,30 @@ async function loadIdeas() {
     list.append(row);
   }
 }
-async function loadReport() {
-  const data = await getJSON('/api/report');
+async function loadReport({ night, running }) {
+  // The final report is written before the end event. Read it then, even if the
+  // page already showed a copy from the middle of the night.
+  const same = night === reportState.night && running === reportState.running;
+  if (same && !reportState.retry) return;
+  const request = { night, running, misses: same ? reportState.misses : 0 };
+  reportState = request;
   const box = document.getElementById('report');
-  if (data.error) { box.className = 'empty'; box.textContent = 'No report yet.'; return; }
+  box.className = 'empty'; box.textContent = 'No report yet.';
+  if (!night) return;
+  const data = await getJSON('/api/report').catch(() => null);
+  if (request !== reportState) return;
+  if (data?.error === 404) {
+    // A finished report can be temporarily unreadable. Try two more polls.
+    request.misses++;
+    request.retry = !running && request.misses < 3;
+    return;
+  }
+  // Retry a busy server or a different night on the next poll.
+  if (data?.night !== night) { request.retry = true; return; }
   box.className = '';
   box.textContent = data.report;
 }
-loadStatus(); loadNight(); loadIdeas(); loadReport();
+loadStatus(); loadNight(); loadIdeas();
 setInterval(loadNight, 3000);
 setInterval(loadStatus, 15000);
 </script>
