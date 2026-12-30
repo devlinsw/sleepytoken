@@ -255,6 +255,7 @@ fn unique_branch(repo: &Path, base: &str) -> String {
 
 pub fn prepare(task: &mut Task, date: &str) -> anyhow::Result<()> {
     if let (true, Some(repo)) = (task.kind == "fix", task.repo.clone()) {
+        let base_sha = worktree_base(&repo)?;
         let base = format!("sleepytoken/{date}-{}", task.slug);
         let branch = unique_branch(&repo, &base);
         let out = util::run_capture(
@@ -263,7 +264,7 @@ pub fn prepare(task: &mut Task, date: &str) -> anyhow::Result<()> {
                 .arg(&repo)
                 .args(["worktree", "add", "-b", &branch])
                 .arg(&task.dir)
-                .arg("HEAD"),
+                .arg(&base_sha),
             Duration::from_secs(60),
         );
         if out.is_some_and(|o| o.ok) && task.dir.is_dir() {
@@ -328,6 +329,115 @@ pub fn prepare(task: &mut Task, date: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn worktree_base(repo: &Path) -> anyhow::Result<String> {
+    let remotes = util::run_capture(
+        Command::new("git").arg("-C").arg(repo).args(["remote"]),
+        Duration::from_secs(10),
+    )
+    .ok_or_else(|| anyhow::anyhow!("cannot inspect remotes for {}", repo.display()))?;
+    if !remotes.ok {
+        return Err(anyhow::anyhow!(
+            "cannot inspect remotes for {}",
+            repo.display()
+        ));
+    }
+
+    let remote_names: Vec<String> = remotes
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|remote| !remote.is_empty())
+        .map(str::to_string)
+        .collect();
+    if remote_names.is_empty() {
+        let head = util::run_capture(
+            Command::new("git").arg("-C").arg(repo).args([
+                "rev-parse",
+                "--verify",
+                "HEAD^{commit}",
+            ]),
+            Duration::from_secs(10),
+        )
+        .ok_or_else(|| anyhow::anyhow!("cannot resolve HEAD for {}", repo.display()))?;
+        if !head.ok || head.stdout.trim().is_empty() {
+            return Err(anyhow::anyhow!(
+                "cannot resolve HEAD for {}",
+                repo.display()
+            ));
+        }
+        return Ok(head.stdout.trim().to_string());
+    }
+    let remote = if remote_names.iter().any(|name| name == "origin") {
+        "origin".to_string()
+    } else if remote_names.len() == 1 {
+        remote_names[0].clone()
+    } else {
+        return Err(anyhow::anyhow!(
+            "cannot choose a remote default branch for {}",
+            repo.display()
+        ));
+    };
+
+    let fetched = util::run_capture(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["fetch", "--quiet", "--no-tags", &remote]),
+        Duration::from_secs(120),
+    )
+    .ok_or_else(|| anyhow::anyhow!("cannot fetch {remote} for {}", repo.display()))?;
+    if !fetched.ok {
+        return Err(anyhow::anyhow!(
+            "cannot fetch {remote} for {}",
+            repo.display()
+        ));
+    }
+
+    let default_head = util::run_capture(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["remote", "set-head", &remote, "--auto"]),
+        Duration::from_secs(30),
+    )
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot resolve {remote}'s default branch for {}",
+            repo.display()
+        )
+    })?;
+    if !default_head.ok {
+        return Err(anyhow::anyhow!(
+            "cannot resolve {remote}'s default branch for {}",
+            repo.display()
+        ));
+    }
+
+    let remote_head = format!("refs/remotes/{remote}/HEAD^{{commit}}");
+    let base = util::run_capture(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--verify", &remote_head]),
+        Duration::from_secs(10),
+    )
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot resolve {remote}'s default branch for {}",
+            repo.display()
+        )
+    })?;
+    if !base.ok || base.stdout.trim().is_empty() {
+        return Err(anyhow::anyhow!(
+            "cannot resolve {remote}'s default branch for {}",
+            repo.display()
+        ));
+    }
+    Ok(base.stdout.trim().to_string())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<util::Output> {
@@ -722,5 +832,105 @@ mod tests {
             t2.branch.as_deref(),
             Some("sleepytoken/2026-12-09-fix-bug-2")
         );
+    }
+
+    #[test]
+    fn fix_worktree_starts_from_fetched_remote_default_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        let repo = tmp.path().join("repo");
+        let writer = tmp.path().join("writer");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", cwd.display()));
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+
+        run_git(
+            tmp.path(),
+            &[
+                "init",
+                "--bare",
+                "--initial-branch=main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        run_git(
+            tmp.path(),
+            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+        );
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+        let stale_head = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        run_git(
+            tmp.path(),
+            &["clone", origin.to_str().unwrap(), writer.to_str().unwrap()],
+        );
+        run_git(&writer, &["config", "user.name", "Test"]);
+        run_git(&writer, &["config", "user.email", "test@example.com"]);
+        run_git(
+            &writer,
+            &["commit", "--allow-empty", "-m", "remote advance"],
+        );
+        run_git(&writer, &["push", "origin", "main"]);
+        run_git(&repo, &["remote", "rename", "origin", "upstream"]);
+        let remote_head = run_git(&origin, &["rev-parse", "refs/heads/main"]);
+        assert_ne!(stale_head, remote_head);
+
+        let night = tmp.path().join("night");
+        std::fs::create_dir_all(&night).unwrap();
+        let mut task = pinned("Use fresh remote base", "", &night, &[]);
+        task.kind = "fix".into();
+        task.repo = Some(repo.clone());
+        prepare(&mut task, "2026-12-30").unwrap();
+
+        assert_eq!(run_git(&task.dir, &["rev-parse", "HEAD"]), remote_head);
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), stale_head);
+    }
+
+    #[test]
+    fn fix_worktree_refuses_to_use_stale_head_when_origin_fetch_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(git(&repo, &["init", "-q", "--initial-branch=main"]).is_some_and(|o| o.ok));
+        assert!(git(&repo, &["config", "user.name", "Test"]).is_some_and(|o| o.ok));
+        assert!(git(&repo, &["config", "user.email", "test@example.com"]).is_some_and(|o| o.ok));
+        assert!(
+            git(&repo, &["commit", "--allow-empty", "-q", "-m", "initial"]).is_some_and(|o| o.ok)
+        );
+        assert!(
+            git(
+                &repo,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    tmp.path().join("missing.git").to_str().unwrap()
+                ]
+            )
+            .is_some_and(|o| o.ok)
+        );
+
+        let night = tmp.path().join("night");
+        std::fs::create_dir_all(&night).unwrap();
+        let mut task = pinned("Refuse stale remote", "", &night, &[]);
+        task.kind = "fix".into();
+        task.repo = Some(repo);
+
+        assert!(prepare(&mut task, "2026-12-30").is_err());
+        assert!(!task.dir.exists());
+        assert!(task.branch.is_none());
     }
 }

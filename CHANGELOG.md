@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Repository fix tasks now fetch their remote and create task worktrees from the remote default branch, not the checked-out local `HEAD`. If the remote cannot be fetched or its default branch cannot be resolved, SleepyToken refuses the repository task instead of silently working from a stale checkout; repositories without a remote still use `HEAD`.
+
 ## 1.1.0 (2026-12-14)
 
 - A custom agent whose command has a folder in it, like `./bin/my-agent`, is found from the folder sleepytoken was started in and run by its full path. Before, `status` showed it as installed, but each run started in the task folder and failed with `No such file or directory` (#232).
